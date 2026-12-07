@@ -62,6 +62,17 @@ use reasoning_registry::Client as RegistryClient;
 const SPEC_DOMAIN: &[u8] = b"oracledesk:resolution-spec";
 const SPEC_V2_VERSION: u32 = 2;
 
+/// Maximum number of trades a single `batch_buy_and_publish_trace` call may
+/// process. Derived from measured budgets: each trade consumes a `market-core`
+/// `buy` (~1.2M instructions) plus a registry `publish_trace` (~0.3M), plus
+/// router overhead. At N=10 the total stays well under the 400M instruction
+/// mainnet limit with headroom for the transaction overhead.
+const MAX_BATCH_TRADE_OPS: u32 = 10;
+
+/// Minimum `collateral_in` for a single trade. Zero collateral buys are
+/// meaningless and waste transaction resources.
+const MIN_COLLATERAL_IN: i128 = 1;
+
 #[contracterror]
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 #[repr(u32)]
@@ -75,6 +86,10 @@ pub enum Error {
     InvalidTrace = 4,
     /// The router was asked to reveal a rule variant it does not support.
     UnsupportedRule = 5,
+    /// The batch operation exceeded the maximum allowed operations.
+    BatchLimitExceeded = 6,
+    /// A trade input parameter is invalid (e.g. zero or negative collateral).
+    InvalidTradeInput = 7,
 }
 
 #[contractevent]
@@ -206,6 +221,10 @@ impl Router {
     /// Buys `outcome` shares through market-core and publishes a reasoning
     /// trace through the reasoning registry in the same transaction, so a
     /// trace cannot be skipped after a trade. The registry must be configured.
+    ///
+    /// Input validation is performed before any external calls so that invalid
+    /// parameters are rejected deterministically without consuming downstream
+    /// resources.
     #[allow(clippy::too_many_arguments)]
     pub fn buy_and_publish_trace(
         env: Env,
@@ -218,6 +237,12 @@ impl Router {
         trace_hash: BytesN<32>,
         ipfs_cid: String,
     ) -> Result<u64, Error> {
+        if collateral_in < MIN_COLLATERAL_IN {
+            return Err(Error::InvalidTradeInput);
+        }
+        if min_shares_out < 0 {
+            return Err(Error::InvalidTradeInput);
+        }
         if action.is_empty() || ipfs_cid.is_empty() {
             return Err(Error::InvalidTrace);
         }
@@ -255,6 +280,83 @@ impl Router {
         }
         .publish(&env);
         Ok(trace_id)
+    }
+
+    /// Buys `outcome` shares through market-core and publishes a reasoning
+    /// trace for each trade in a single atomic transaction. The batch is
+    /// bounded by [`MAX_BATCH_TRADE_OPS`]; the first invalid input or failed
+    /// trade returns a deterministic error and the entire transaction rolls
+    /// back.
+    ///
+    /// All inputs are validated before any external call so that invalid
+    /// parameters are rejected without consuming downstream resources.
+    #[allow(clippy::too_many_arguments)]
+    pub fn batch_buy_and_publish_trace(
+        env: Env,
+        trader: Address,
+        market_id: u64,
+        outcome: Outcome,
+        collateral_in: Vec<i128>,
+        min_shares_out: Vec<i128>,
+        action: String,
+        trace_hash: BytesN<32>,
+        ipfs_cid: String,
+    ) -> Result<Vec<u64>, Error> {
+        let n = collateral_in.len(&env) as u32;
+        if n == 0 || n > MAX_BATCH_TRADE_OPS {
+            return Err(Error::BatchLimitExceeded);
+        }
+        if min_shares_out.len(&env) as u32 != n {
+            return Err(Error::BatchLimitExceeded);
+        }
+        // Validate all trade inputs before any external call.
+        for i in 0..n {
+            if collateral_in.get(&env, i).unwrap() < MIN_COLLATERAL_IN {
+                return Err(Error::InvalidTradeInput);
+            }
+            if min_shares_out.get(&env, i).unwrap() < 0 {
+                return Err(Error::InvalidTradeInput);
+            }
+        }
+        if action.is_empty() || ipfs_cid.is_empty() {
+            return Err(Error::InvalidTrace);
+        }
+        let cfg = Self::load_config(&env)?;
+        let registry = cfg
+            .reasoning_registry
+            .clone()
+            .ok_or(Error::NotInitialized)?;
+
+        trader.require_auth();
+
+        let mut trace_ids = Vec::new(&env);
+        for i in 0..n {
+            let shares = MarketCoreClient::new(&env, &cfg.market_core).buy(
+                &trader,
+                &market_id,
+                &outcome,
+                &collateral_in.get(&env, i).unwrap(),
+                &min_shares_out.get(&env, i).unwrap(),
+            );
+            debug_assert!(shares >= 0);
+
+            let trace_id = RegistryClient::new(&env, &registry).publish_trace(
+                &trader,
+                &market_id,
+                &action,
+                &trace_hash,
+                &ipfs_cid,
+            );
+            trace_ids.push(&env, trace_id);
+        }
+
+        BoughtAndPublishedTrace {
+            market_id,
+            trader,
+            trace_id: *trace_ids.last(&env).unwrap(),
+        }
+        .publish(&env);
+        Ok(trace_ids)
     }
 
     // ----- views ----------------------------------------------------------

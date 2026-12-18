@@ -1,4 +1,43 @@
-.PHONY: setup build test lint fmt deploy-testnet deploy-timelock seed-market demo bindings clean interface-check budget budget-update
+.PHONY: setup build test lint fmt deploy-testnet deploy-timelock seed-market demo bindings clean interface-check budget budget-update verify-wasm check-wasm release-check release-rehearsal doctor
+
+# Read-only contributor environment check (issue #412). Reports required tool
+# versions, missing components, and network-independent prerequisites before
+# build/test. Never installs tools, writes files, or changes machine state.
+# Exits non-zero if any required prerequisite is missing.
+doctor:
+	@fail=0; \
+	check_tool() { \
+		name="$$1"; hint="$$2"; \
+		if command -v "$$name" >/dev/null 2>&1; then \
+			printf 'ok   %-14s %s\n' "$$name" "$$($$name --version 2>&1 | head -n 1)"; \
+		else \
+			printf 'MISS %-14s %s\n' "$$name" "$$hint"; fail=1; \
+		fi; \
+	}; \
+	check_tool cargo "install Rust toolchain (https://rustup.rs)"; \
+	check_tool rustc "install Rust toolchain (https://rustup.rs)"; \
+	check_tool stellar "install Stellar CLI (https://developers.stellar.org/docs/tools/developer-tools/cli/install-cli)"; \
+	check_tool node "install Node.js 18+ (https://nodejs.org)"; \
+	check_tool npm "install Node.js 18+ (https://nodejs.org)"; \
+	check_tool python3 "install Python 3 (https://www.python.org)"; \
+	check_tool git "install git (https://git-scm.com)"; \
+	if command -v rustup >/dev/null 2>&1; then \
+		if rustup target list --installed 2>/dev/null | grep -q '^wasm32v1-none$$'; then \
+			printf 'ok   %-14s wasm32v1-none target installed\n' "rust-target"; \
+		else \
+			printf 'MISS %-14s run: rustup target add wasm32v1-none\n' "rust-target"; fail=1; \
+		fi; \
+	else \
+		printf 'MISS %-14s rustup not found; cannot verify wasm32v1-none target\n' "rust-target"; fail=1; \
+	fi; \
+	for f in Cargo.toml scripts/sync-vendored-wasm.sh scripts/check-wasm-determinism.sh scripts/coverage.sh scripts/formal.sh; do \
+		if [ -e "$$f" ]; then printf 'ok   %-14s %s\n' "file" "$$f"; \
+		else printf 'MISS %-14s %s\n' "file" "$$f"; fail=1; fi; \
+	done; \
+	if [ "$$fail" -ne 0 ]; then \
+		echo "doctor: missing prerequisites above — see README.md Prerequisites" >&2; exit 1; \
+	fi; \
+	echo "doctor: all required prerequisites present"
 
 # Installs Node dependencies for the TypeScript packages. Rust toolchain,
 # the `stellar` CLI, and Python 3 are expected to already be on PATH — see
@@ -179,3 +218,7 @@ interface-check:
 		CARGO_TARGET_DIR=target cargo run --quiet --locked --manifest-path scripts/interface-manifest/Cargo.toml -- \
 		check --pkg-dir packages/bindings/$$pkg --base-ref "$(INTERFACE_BASE_REF)" || exit 1; \
 	done
+
+# Coordinated release gate (issue #411).
+#
+# Versioning rules: contracts

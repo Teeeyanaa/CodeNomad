@@ -19,8 +19,32 @@
           <option value="future" disabled>Future (unavailable)</option>
         </select>
       </label>
-      <button class="wallet-button" id="wallet-button" type="button"><span class="wallet-dot"></span> Connect wallet</button>
+      <button class="wallet-button" id="wallet-button" type="button" aria-haspopup="dialog" aria-expanded="false" aria-controls="wallet-panel"><span class="wallet-dot"></span> Connect wallet</button>
     </header>
+
+    <section class="wallet-panel" id="wallet-panel" role="region" aria-label="Wallet connection" hidden>
+      <div class="wallet-panel-row">
+        <span class="wallet-panel-label">Public key</span>
+        <code id="wallet-public-key" class="wallet-public-key">Not connected</code>
+      </div>
+      <div class="wallet-panel-row">
+        <span class="wallet-panel-label">Wallet network</span>
+        <span id="wallet-network" class="wallet-network">—</span>
+      </div>
+      <div class="wallet-panel-row">
+        <span class="wallet-panel-label">Expected network</span>
+        <span id="wallet-expected-network" class="wallet-expected-network">Stellar testnet</span>
+      </div>
+      <div class="wallet-panel-actions">
+        <button class="text-button" id="wallet-connect" type="button">Connect</button>
+        <button class="text-button" id="wallet-disconnect" type="button" hidden>Disconnect</button>
+      </div>
+      <p class="wallet-status" id="wallet-status" role="status" aria-live="polite" data-state="disconnected">Wallet disconnected. Connect a supported Stellar wallet to continue.</p>
+      <div class="wallet-recovery" id="wallet-recovery" hidden>
+        <button class="text-button" id="wallet-retry" type="button">Retry connection</button>
+        <button class="text-button" id="wallet-switch-network" type="button" hidden>Switch wallet network</button>
+      </div>
+    </section>
 
     <main id="main-content" tabindex="-1">
       <section class="intro reveal">
@@ -60,6 +84,28 @@
             aria-label="Retry loading markets"
           >Retry <span aria-hidden="true">↻</span></button>
         </div>
+        <div class="market-controls" role="group" aria-label="Market list controls">
+          <label class="market-control" for="market-sort">Sort markets
+            <select id="market-sort" aria-label="Sort markets">
+              <option value="volume-desc" selected>Volume (high to low)</option>
+              <option value="volume-asc">Volume (low to high)</option>
+              <option value="name-asc">Name (A to Z)</option>
+              <option value="status">Status</option>
+            </select>
+          </label>
+          <label class="market-control" for="market-page-size">Rows per page
+            <select id="market-page-size" aria-label="Rows per page">
+              <option value="5" selected>5</option>
+              <option value="10">10</option>
+              <option value="20">20</option>
+            </select>
+          </label>
+          <nav class="market-pagination" aria-label="Market pagination">
+            <button class="text-button" id="market-prev" type="button" aria-label="Previous page of markets" disabled>Prev</button>
+            <span id="market-page-status" role="status" aria-live="polite">Page 1</span>
+            <button class="text-button" id="market-next" type="button" aria-label="Next page of markets" disabled>Next</button>
+          </nav>
+        </div>
         <div class="market-layout">
           <div class="market-list" id="market-list" role="group" aria-label="Market selection">
             <!-- Rows injected by app.js from live indexer data. No fixture rows. -->
@@ -79,50 +125,80 @@
           <span
             id="ledger-staleness"
             class="ledger-staleness"
-            data-state="fresh"
             role="status"
             aria-live="polite"
-          ></span>
+            data-state="fresh"
+          >Fresh</span>
         </div>
       </section>
 
-      <section class="bottom-grid reveal"><article class="panel trace-panel"><div class="section-heading compact"><div><p class="eyebrow">Reasoning registry</p><h2>Latest traces</h2></div><span class="verified">● Verified on-chain</span></div><div class="trace"><span class="trace-number">01</span><div><strong>Trader / buy YES</strong><small>Election turnout over 70% · 2 min ago</small></div><span class="hash">0x8c…b41</span></div><div class="trace"><span class="trace-number">02</span><div><strong>Market maker / seed</strong><small>Fed holds rates in May · 18 min ago</small></div><span class="hash">0xe2…91f</span></div><div class="trace"><span class="trace-number">03</span><div><strong>Trader / sell NO</strong><small>BTC above $120k by June · 41 min ago</small></div><span class="hash">0x31…d09</span></div></article><article class="panel contract-panel"><div class="section-heading compact"><div><p class="eyebrow">Connected contracts</p><h2>Testnet wiring</h2></div><span class="network-tag">TESTNET</span></div><div class="contract-row"><span>Market core</span><a id="market-link" target="_blank" rel="noreferrer">CC4M…SRK2O ↗</a></div><div class="contract-row"><span>Reasoning registry</span><a id="registry-link" target="_blank" rel="noreferrer">CAFE…CH6M ↗</a></div><div class="contract-row"><span>x402 trace API</span><span id="api-status" class="api-status"><span class="status-dot"></span>Checking</span></div></article></section>
-
-      <section class="trace-viewer reveal" id="trace-viewer" aria-labelledby="trace-viewer-title">
-        <div class="section-heading"><div><p class="eyebrow">Paid trace viewer</p><h2 id="trace-viewer-title">Inspect a verified trace</h2></div><span class="network-tag">x402</span></div>
-        <form class="trace-viewer-form" id="trace-viewer-form">
-          <label class="trace-viewer-field">
-            <span>Trace hash</span>
-            <input id="trace-hash-input" name="traceHash" type="text" autocomplete="off" spellcheck="false" placeholder="0x…" required />
-          </label>
-          <button class="text-button" id="trace-viewer-submit" type="submit">Request trace <span aria-hidden="true">→</span></button>
-        </form>
-        <div class="trace-viewer-status" id="trace-viewer-status" role="status" aria-live="polite" data-state="idle">
-          <p class="trace-viewer-message" id="trace-viewer-message">Enter a trace hash to request the paid trace. Content is shown only after payment and hash/signature verification.</p>
+      <section class="trace-viewer reveal" id="trace-viewer" aria-labelledby="trace-viewer-heading">
+        <div class="section-heading">
+          <div>
+            <p class="eyebrow">Paid trace viewer / x402</p>
+            <h2 id="trace-viewer-heading">Verified reasoning trail</h2>
+          </div>
+          <button class="text-button" id="trace-export" type="button" aria-label="Export verified trace evidence" disabled>Export evidence <span aria-hidden="true">↓</span></button>
         </div>
-        <div class="trace-viewer-content" id="trace-viewer-content" hidden></div>
-        <div class="trace-provenance" id="trace-provenance" hidden aria-labelledby="trace-provenance-title">
-          <div class="section-heading compact">
-            <div><p class="eyebrow">Provenance</p><h3 id="trace-provenance-title">Trace provenance &amp; verification</h3></div>
-            <span class="provenance-source" id="trace-provenance-source" data-source="unknown">Unknown source</span>
+
+        <form class="trace-request" id="trace-request-form" aria-label="Request a paid trace">
+          <label class="trace-field" for="trace-id">Trace ID
+            <input id="trace-id" name="traceId" type="text" autocomplete="off" spellcheck="false" placeholder="e.g. trace-0001" required aria-describedby="trace-request-hint" />
+          </label>
+          <button class="text-button" id="trace-request-submit" type="submit">Request trace</button>
+          <p class="trace-hint" id="trace-request-hint">Requesting a trace may require an x402 payment. You will be asked to confirm before any payment is initiated.</p>
+        </form>
+
+        <div class="trace-states" role="group" aria-label="Trace verification states">
+          <div class="trace-state" id="trace-payment-state" data-state="idle" role="status" aria-live="polite">
+            <span class="trace-state-label">Payment</span>
+            <span class="trace-state-value" id="trace-payment-value">Not required yet</span>
           </div>
-          <dl class="provenance-grid" id="trace-provenance-grid">
-            <div class="provenance-item"><dt>Registry</dt><dd id="provenance-registry">—</dd></div>
-            <div class="provenance-item"><dt>Agent</dt><dd id="provenance-agent">—</dd></div>
-            <div class="provenance-item"><dt>Key identity</dt><dd id="provenance-key">—</dd></div>
-            <div class="provenance-item"><dt>Trace hash</dt><dd id="provenance-hash">—</dd></div>
-            <div class="provenance-item"><dt>Schema version</dt><dd id="provenance-schema">—</dd></div>
-            <div class="provenance-item"><dt>Signature</dt><dd id="provenance-signature" data-state="unknown">—</dd></div>
+          <div class="trace-state" id="trace-retrieval-state" data-state="idle" role="status" aria-live="polite">
+            <span class="trace-state-label">Retrieval</span>
+            <span class="trace-state-value" id="trace-retrieval-value">No trace requested</span>
+          </div>
+          <div class="trace-state" id="trace-hash-state" data-state="idle" role="status" aria-live="polite">
+            <span class="trace-state-label">Hash verification</span>
+            <span class="trace-state-value" id="trace-hash-value">Not verified</span>
+          </div>
+          <div class="trace-state" id="trace-provenance-state" data-state="idle" role="status" aria-live="polite">
+            <span class="trace-state-label">Provenance</span>
+            <span class="trace-state-value" id="trace-provenance-value">Unknown</span>
+          </div>
+        </div>
+
+        <div class="trace-payment-confirm" id="trace-payment-confirm" role="alertdialog" aria-modal="true" aria-labelledby="trace-payment-confirm-title" aria-describedby="trace-payment-confirm-detail" hidden>
+          <h3 id="trace-payment-confirm-title">Confirm x402 payment</h3>
+          <p id="trace-payment-confirm-detail">This trace requires a payment before it can be retrieved. No payment has been sent yet.</p>
+          <dl class="trace-payment-detail">
+            <dt>Amount</dt><dd id="trace-payment-amount">—</dd>
+            <dt>Asset</dt><dd id="trace-payment-asset">—</dd>
+            <dt>Network</dt><dd id="trace-payment-network">—</dd>
+            <dt>Recipient</dt><dd id="trace-payment-recipient">—</dd>
           </dl>
-          <p class="provenance-disclaimer" id="provenance-disclaimer">A valid signature proves the trace was authored by the listed key and matches the on-chain hash. It does not prove the strategy is economically sound.</p>
-          <div class="provenance-actions">
-            <button class="text-button" id="provenance-export" type="button" disabled>Export evidence <span aria-hidden="true">↓</span></button>
-            <span class="provenance-export-note" id="provenance-export-note">Export is available only after verification succeeds.</span>
+          <div class="trace-payment-actions">
+            <button class="text-button" id="trace-payment-confirm-button" type="button">Confirm and pay</button>
+            <button class="text-button" id="trace-payment-cancel-button" type="button">Cancel</button>
           </div>
+        </div>
+
+        <div class="trace-recovery" id="trace-recovery" hidden>
+          <button class="text-button" id="trace-retry" type="button">Retry trace request</button>
+        </div>
+
+        <div class="trace-content" id="trace-content" hidden aria-live="polite">
+          <h3 class="trace-content-heading">Verified trace content</h3>
+          <pre class="trace-content-body" id="trace-content-body" tabindex="0"></pre>
+          <dl class="trace-content-meta">
+            <dt>Verified content hash</dt><dd><code id="trace-content-hash">—</code></dd>
+            <dt>Network</dt><dd id="trace-content-network">—</dd>
+            <dt>Source</dt><dd id="trace-content-source">—</dd>
+          </dl>
         </div>
       </section>
     </main>
-    <footer><span>ORACLE<span class="footer-accent">DESK</span> · AUTONOMOUS MARKETS</span><span>Built on Stellar / Soroban</span></footer>
+
     <script type="module" src="/app.js"></script>
   </body>
 </html>

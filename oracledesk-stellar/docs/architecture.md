@@ -299,7 +299,8 @@ voided and the bond refunded. `guardian_void_market` during a dispute also
 refunds it. Bonds leave escrow only via the permissionless
 `claim_dispute_bond` (pull, so a payee that cannot receive cannot block
 settlement); the resolver's token balance always equals the bonds it still
-holds.
+holds. Deadlines, events and replay rules are in
+[bonded-dispute-lifecycle.md](bonded-dispute-lifecycle.md).
 
 ```mermaid
 stateDiagram-v2

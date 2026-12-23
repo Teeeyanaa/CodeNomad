@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Model-checks docs/formal/resolver.tla with TLC.
+# Model-checks docs/formal/resolver.tla and bonded_dispute.tla with TLC.
 #
 #   make formal                       # skips (exit 0) when Java is missing
 #   TLA2TOOLS=/path/tla2tools.jar make formal
@@ -45,6 +45,8 @@ CONFIGS=(
   "resolver_rotation       0  rotation proposals/acceptance preserve signer eligibility safety"
   "resolver_hybrid         0  hybrid fallback keeps weighted-key safety invariants"
   "resolver_hybrid_live    0  honest weighted signers => eventually Resolved under hybrid fallback"
+  "bonded_dispute          0  bond custody, deadlines, replay and termination (guardian escalation)"
+  "bonded_dispute_committee 0  the same with a 2-of-3 escalation committee"
 )
 
 META="$(mktemp -d)"
@@ -53,14 +55,20 @@ fail=0
 cd "$DIR"
 for row in "${CONFIGS[@]}"; do
   read -r cfg want desc <<<"$row"
+  case "$cfg" in
+    bonded_dispute*) module=bonded_dispute ;;
+    *) module=resolver ;;
+  esac
   start=$(date +%s)
   set +e
-  out=$(java -XX:+UseParallelGC -cp "$JAR" tlc2.TLC -config "$cfg.cfg" resolver.tla \
+  out=$(java -XX:+UseParallelGC -cp "$JAR" tlc2.TLC -config "$cfg.cfg" "$module.tla" \
         -workers auto -noGenerateSpecTE -metadir "$META/$cfg" 2>&1)
   got=$?
   set -e
-  states=$(grep -E "distinct states found" <<<"$out" | tail -1 | sed -E 's/.*, ([0-9,]+) distinct states found.*/\1/')
-  verdict=$(grep -E "is violated|was violated|No error has been found" <<<"$out" | head -1)
+  # `|| true`: a config that fails to parse prints neither line; report it as
+  # FAIL and keep checking the others.
+  states=$(grep -E "distinct states found" <<<"$out" | tail -1 | sed -E 's/.*, ([0-9,]+) distinct states found.*/\1/' || true)
+  verdict=$(grep -E "is violated|was violated|No error has been found" <<<"$out" | head -1 || true)
   if [ "$got" -eq "$want" ]; then status=ok; else status=FAIL; fail=1; fi
   printf '%-4s %-22s exit=%-2s (want %-2s) %7ss  %s distinct states\n     %s\n     %s\n' \
     "$status" "$cfg" "$got" "$want" "$(( $(date +%s) - start ))" "${states:-?}" "$desc" "$verdict"

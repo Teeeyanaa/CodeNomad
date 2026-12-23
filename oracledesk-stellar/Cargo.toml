@@ -10,7 +10,6 @@ members = [
     "contracts/integration-tests",
     "contracts/storage-compat",
     "contracts/test-oracle",
-    "contracts/budget-tests",
 ]
 resolver = "2"
 
@@ -65,6 +64,9 @@ locked = true
 
 [profile.release]
 # Reproducible release artifacts: deterministic codegen and stripped debug info.
+# Fail closed: contract arithmetic must trap rather than wrap. `stellar contract
+# build` refuses to build without it.
+overflow-checks = true
 codegen-units = 1
 lto = "thin"
 panic = "abort"

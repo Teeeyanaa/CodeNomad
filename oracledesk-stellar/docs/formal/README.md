@@ -86,8 +86,9 @@ market to signer mode. `NoFallbackBeforeDeadline` and
 proceeds through the signer actions unchanged.
 
 **Not modelled** (deliberately; each is orthogonal to the lifecycle): FPMM
-pricing, treasury and tokens, `SignersDisputable` bonds (`Disputed` state),
-and `u64` overflow (naturals are used; see Notes). Hybrid, weighted and
+pricing, treasury and tokens, `SignersDisputable` bonds (`Disputed` state; see
+[`bonded_dispute.tla`](bonded_dispute.tla) and
+[the lifecycle](../bonded-dispute-lifecycle.md)), and `u64` overflow (naturals are used; see Notes). Hybrid, weighted and
 committee resolution all end in the same `resolve`/`void_market` calls
 modelled here.
 

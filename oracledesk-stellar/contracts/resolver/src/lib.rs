@@ -7,8 +7,11 @@ extern crate std;
 
 use soroban_sdk::{
     contract, contracterror, contractevent, contractimpl, contracttype, token, xdr::ToXdr, Address,
-    Bytes, BytesN, Env, Symbol, Vec,
+    Bytes, BytesN, Env, Vec,
 };
+// Reaches the test modules through `use super::*`.
+#[cfg(test)]
+use soroban_sdk::Symbol;
 
 // market-core is imported from its compiled wasm rather than as a normal
 // Cargo path dependency: `#[contractimpl]` exports every contract entrypoint
@@ -72,19 +75,16 @@ pub const MAX_COMMITTEE: u32 = 32;
 /// Minimum time-lock delay for proposing and executing committee rotations (1 day).
 pub const MIN_ROTATION_DELAY: u64 = 86_400;
 
-#[contracttype]
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub enum OracleAsset {
-    Stellar(Address),
-    Other(Symbol),
-}
-
 /// Grace period for revealing specs before guardian void is allowed (3 days).
 pub const REVEAL_GRACE_SECS: u64 = 3 * 86_400;
 /// Grace period for oracle recovery before guardian void is allowed (1 day).
 pub const ORACLE_GRACE_SECS: u64 = 86_400;
 /// Grace period for stalled signers before guardian void is allowed (7 days).
 pub const SIGNER_GRACE_SECS: u64 = 7 * 86_400;
+/// Most signer plus escalation-member addresses `DisputableSpecRevealed`
+/// repeats. Keeps the event far below the network's 16 KiB per-transaction
+/// event limit, so a large committed spec can always still be revealed.
+pub const MAX_REVEALED_ADDRESSES: u32 = 128;
 /// Maximum number of proposal cancellations per market allowed by the guardian.
 pub const MAX_CANCELS_PER_MARKET: u32 = 2;
 
@@ -117,13 +117,13 @@ impl OraclePolicy {
     /// The permissive default: no allow/deny entries, no staleness bounds and
     /// no asset-pair restriction. Stored on first `set_oracle_policy` so an
     /// unset policy behaves identically to the pre-policy contract.
-    fn permissive() -> Self {
+    fn permissive(env: &Env) -> Self {
         Self {
-            allow: Vec::new(),
-            deny: Vec::new(),
+            allow: Vec::new(env),
+            deny: Vec::new(env),
             min_staleness: 0,
             max_staleness: 0,
-            require_asset_pair: Vec::new(),
+            require_asset_pair: Vec::new(env),
         }
     }
 
@@ -333,6 +333,14 @@ pub enum AttestedOutcome {
 }
 
 impl AttestedOutcome {
+    fn from_verdict(verdict: Verdict) -> Self {
+        match verdict {
+            Verdict::Yes => Self::Yes,
+            Verdict::No => Self::No,
+            Verdict::Invalid => Self::Invalid,
+        }
+    }
+
     /// The market-core outcome this settles to; `None` for `Invalid` (void).
     fn to_market(self) -> Option<Outcome> {
         match self {
@@ -591,6 +599,45 @@ pub enum Error {
     NoPendingAdmin = 42,
     /// A proposed admin handover was not accepted within its `expires_at`.
     PendingAdminExpired = 43,
+    /// A market-core call failed; the callee's own code is never leaked
+    /// (ADR 0006). Appended, so published codes keep their numbers.
+    MarketCoreCallFailed = 44,
+    /// A reasoning-registry call failed.
+    RegistryCallFailed = 45,
+    /// The revealed oracle configuration violates the [`OraclePolicy`].
+    OraclePolicyViolation = 46,
+    /// The bond could not be moved into or out of escrow (balance, trustline
+    /// or token authorization). The token's own code is never leaked.
+    BondTransferFailed = 47,
+}
+
+/// Converts the shared `Outcome` into the `contractimport!`-generated one.
+fn to_core_outcome(outcome: &Outcome) -> market_core::Outcome {
+    match outcome {
+        Outcome::Yes => market_core::Outcome::Yes,
+        Outcome::No => market_core::Outcome::No,
+    }
+}
+
+/// Runs a generated `try_*` market-core call. Any callee, host or decoding
+/// failure becomes a resolver error, so the invocation reverts as a whole.
+fn core_call<T, C, E>(
+    result: Result<Result<T, C>, Result<E, soroban_sdk::InvokeError>>,
+) -> Result<T, Error> {
+    match result {
+        Ok(Ok(value)) => Ok(value),
+        Ok(Err(_)) | Err(_) => Err(Error::MarketCoreCallFailed),
+    }
+}
+
+/// Counterpart of [`core_call`] for the reasoning registry.
+fn registry_call<T, C, E>(
+    result: Result<Result<T, C>, Result<E, soroban_sdk::InvokeError>>,
+) -> Result<T, Error> {
+    match result {
+        Ok(Ok(value)) => Ok(value),
+        Ok(Err(_)) | Err(_) => Err(Error::RegistryCallFailed),
+    }
 }
 
 #[contracttype]
@@ -807,9 +854,8 @@ pub struct Disputed {
 /// the bond but is reported as `verdict: Invalid, disputer_won: false`. That
 /// pair also describes a ruling of `Invalid` that upholds an `Invalid`
 /// proposal; the two differ in the bond's payee (disputer on timeout,
-/// market-core treasury when upheld), readable from the `Dispute` entry
-/// until `claim_dispute_bond` runs. `payout` is the escrowed bond, claimable
-/// by its payee.
+/// market-core treasury when upheld), reported by [`DisputeClosed`]. `payout`
+/// is the escrowed bond, claimable by its payee.
 #[contractevent]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct DisputeSettled {
@@ -818,6 +864,92 @@ pub struct DisputeSettled {
     pub verdict: Verdict,
     pub disputer_won: bool,
     pub payout: i128,
+}
+
+/// Which terminal path closed a bonded dispute (see [`DisputeClosed`]).
+#[contracttype]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DisputeResult {
+    /// The authority confirmed the proposal: the bond is slashed.
+    Upheld,
+    /// The authority ruled against the proposal: the bond is refunded.
+    Overturned,
+    /// Nobody ruled before the escalation deadline: void, bond refunded.
+    TimedOut,
+    /// The guardian voided the disputed market: bond refunded.
+    GuardianVoided,
+}
+
+// The events below are emitted only for `SignersDisputable` markets, next to
+// the unchanged `Disputed`/`DisputeSettled`/`GuardianAction`. Together with
+// `Attested` and `ResolutionProposedV2` they make a dispute replayable from
+// the event stream alone (docs/bonded-dispute-lifecycle.md).
+
+/// The revealed rule and the commitment it matched. `salt` is `None` for a
+/// legacy commitment; otherwise it completes the `ResolutionSpecV2` envelope
+/// (with this network and market-core), so `resolution_hash` is recomputable.
+/// `spec` is `None` above [`MAX_REVEALED_ADDRESSES`]; it is then read from the
+/// reveal transaction's arguments and checked against `resolution_hash`.
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DisputableSpecRevealed {
+    #[topic]
+    pub market_id: u64,
+    pub resolution_hash: BytesN<32>,
+    pub salt: Option<BytesN<32>>,
+    pub spec: Option<DisputableSignerConfig>,
+}
+
+/// What a dispute froze and when it lapses. Rulings are accepted strictly
+/// before `escalation_deadline`; `expire_dispute` from that instant on.
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DisputeOpened {
+    #[topic]
+    pub market_id: u64,
+    pub proposal: AttestedOutcome,
+    pub proposed_at: u64,
+    pub opened_at: u64,
+    pub escalation_deadline: u64,
+    pub token: Address,
+}
+
+/// One escalation-committee vote; `count` includes it.
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct EscalationVoted {
+    #[topic]
+    pub market_id: u64,
+    #[topic]
+    pub member: Address,
+    pub verdict: Verdict,
+    pub count: u32,
+}
+
+/// Emitted exactly once per dispute, on every terminal path: the market's
+/// final outcome (`Invalid` is a void) and who is owed the bond.
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DisputeClosed {
+    #[topic]
+    pub market_id: u64,
+    pub result: DisputeResult,
+    pub outcome: AttestedOutcome,
+    pub payee: Address,
+    pub token: Address,
+    pub bond: i128,
+    pub closed_at: u64,
+}
+
+/// The bond left escrow.
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DisputeBondClaimed {
+    #[topic]
+    pub market_id: u64,
+    pub payee: Address,
+    pub token: Address,
+    pub bond: i128,
 }
 
 #[contractevent]
@@ -1026,7 +1158,7 @@ impl Resolver {
     /// was already registered for this market.
     pub fn register_price_spec(env: Env, market_id: u64, spec: PriceConfig) -> Result<(), Error> {
         let rule = ResolutionSpec::Price(spec);
-        Self::reveal(&env, market_id, &rule, &legacy_spec_hash(&env, &rule))
+        Self::reveal(&env, market_id, &rule, &legacy_spec_hash(&env, &rule), None)
     }
 
     /// Reveals a decimal-explicit price rule committed to as
@@ -1075,7 +1207,7 @@ impl Resolver {
     /// See `register_price_spec` — same commit/reveal rule, signer mode.
     pub fn register_signer_spec(env: Env, market_id: u64, spec: SignerConfig) -> Result<(), Error> {
         let rule = ResolutionSpec::Signers(spec);
-        Self::reveal(&env, market_id, &rule, &legacy_spec_hash(&env, &rule))
+        Self::reveal(&env, market_id, &rule, &legacy_spec_hash(&env, &rule), None)
     }
 
     /// See `register_price_spec` — same commit/reveal rule, signer mode whose
@@ -1086,7 +1218,7 @@ impl Resolver {
         spec: DisputableSignerConfig,
     ) -> Result<(), Error> {
         let rule = ResolutionSpec::SignersDisputable(spec);
-        Self::reveal(&env, market_id, &rule, &legacy_spec_hash(&env, &rule))
+        Self::reveal(&env, market_id, &rule, &legacy_spec_hash(&env, &rule), None)
     }
 
     /// See `register_price_spec` — same commit/reveal rule, weighted Ed25519
@@ -1097,7 +1229,7 @@ impl Resolver {
         spec: WeightedKeyConfig,
     ) -> Result<(), Error> {
         let rule = ResolutionSpec::WeightedKeys(spec);
-        Self::reveal(&env, market_id, &rule, &legacy_spec_hash(&env, &rule))
+        Self::reveal(&env, market_id, &rule, &legacy_spec_hash(&env, &rule), None)
     }
 
     /// Reveals a rule committed to through a [`ResolutionSpecV2`] envelope.
@@ -1115,7 +1247,13 @@ impl Resolver {
         {
             return Err(Error::DomainMismatch);
         }
-        Self::reveal(&env, market_id, &spec.rule, &spec_v2_hash(&env, &spec))
+        Self::reveal(
+            &env,
+            market_id,
+            &spec.rule,
+            &spec_v2_hash(&env, &spec),
+            Some(spec.salt.clone()),
+        )
     }
 
     /// Registers a reusable committee specification for `market_id`.
@@ -1141,7 +1279,7 @@ impl Resolver {
     /// Registers a hybrid resolution specification (price feed with attested fallback).
     pub fn register_hybrid_spec(env: Env, market_id: u64, spec: HybridConfig) -> Result<(), Error> {
         let rule = ResolutionSpec::Hybrid(spec);
-        Self::reveal(&env, market_id, &rule, &legacy_spec_hash(&env, &rule))
+        Self::reveal(&env, market_id, &rule, &legacy_spec_hash(&env, &rule), None)
     }
 
     /// Creates a reusable committee with an admin, member set, threshold, and time-lock delay.
@@ -1539,7 +1677,16 @@ impl Resolver {
         }
 
         core_call(core.try_void_market(&market_id))?;
-        Self::refund_open_dispute(&env, market_id);
+        if let Ok(dispute) = Self::open_dispute(&env, market_id) {
+            Self::close_dispute(
+                &env,
+                market_id,
+                dispute,
+                DisputeResult::GuardianVoided,
+                AttestedOutcome::Invalid,
+                None,
+            );
+        }
         Self::set_state(&env, market_id, ResolutionState::Finalized);
         Self::bump_market_entries(&env, market_id, market.close_time);
         GuardianAction {
@@ -2264,18 +2411,20 @@ impl Resolver {
         let market_core: Address = Self::instance_get(&env, DataKey::MarketCore)?;
         let token =
             core_call(MarketCoreClient::new(&env, &market_core).try_get_config())?.collateral;
-        token::Client::new(&env, &token).transfer(
+        Self::move_bond(
+            &env,
+            &token,
             &disputer,
-            env.current_contract_address(),
-            &config.dispute_bond,
-        );
+            &env.current_contract_address(),
+            config.dispute_bond,
+        )?;
         Self::persist(
             &env,
             &DataKey::Dispute(market_id),
             &Dispute {
                 disputer: disputer.clone(),
                 bond: config.dispute_bond,
-                token,
+                token: token.clone(),
                 opened_at: now,
                 payee: None,
             },
@@ -2286,6 +2435,15 @@ impl Resolver {
             disputer,
             bond: config.dispute_bond,
             alternative,
+        }
+        .publish(&env);
+        DisputeOpened {
+            market_id,
+            proposal: proposal.outcome,
+            proposed_at: proposal.proposed_at,
+            opened_at: now,
+            escalation_deadline: now.saturating_add(config.escalation_timeout),
+            token,
         }
         .publish(&env);
         Ok(())
@@ -2319,7 +2477,7 @@ impl Resolver {
             return Err(Error::NotSigner);
         }
         Self::require_escalation_open(&env, market_id, config.escalation_timeout)?;
-        let vote = DataKey::EscalationVote(market_id, member);
+        let vote = DataKey::EscalationVote(market_id, member.clone());
         if env.storage().persistent().has(&vote) {
             return Err(Error::AlreadyAttested);
         }
@@ -2327,6 +2485,13 @@ impl Resolver {
         let count_key = DataKey::EscalationCount(market_id, verdict);
         let count = env.storage().persistent().get(&count_key).unwrap_or(0u32) + 1;
         Self::persist(&env, &count_key, &count);
+        EscalationVoted {
+            market_id,
+            member,
+            verdict,
+            count,
+        }
+        .publish(&env);
         if count >= k {
             Self::apply_verdict(&env, market_id, verdict)?;
         }
@@ -2344,7 +2509,6 @@ impl Resolver {
         }
         let market_core: Address = Self::instance_get(&env, DataKey::MarketCore)?;
         core_call(MarketCoreClient::new(&env, &market_core).try_void_market(&market_id))?;
-        Self::refund_open_dispute(&env, market_id);
         Self::set_state(&env, market_id, ResolutionState::Finalized);
         DisputeSettled {
             market_id,
@@ -2353,6 +2517,14 @@ impl Resolver {
             payout: dispute.bond,
         }
         .publish(&env);
+        Self::close_dispute(
+            &env,
+            market_id,
+            dispute,
+            DisputeResult::TimedOut,
+            AttestedOutcome::Invalid,
+            None,
+        );
         Ok(())
     }
 
@@ -2367,11 +2539,20 @@ impl Resolver {
             .ok_or(Error::NoDispute)?;
         let payee = dispute.payee.ok_or(Error::DisputeActive)?;
         env.storage().persistent().remove(&key);
-        token::Client::new(&env, &dispute.token).transfer(
+        Self::move_bond(
+            &env,
+            &dispute.token,
             &env.current_contract_address(),
             &payee,
-            &dispute.bond,
-        );
+            dispute.bond,
+        )?;
+        DisputeBondClaimed {
+            market_id,
+            payee,
+            token: dispute.token,
+            bond: dispute.bond,
+        }
+        .publish(&env);
         Ok(())
     }
 
@@ -2484,41 +2665,67 @@ impl Resolver {
         Ok(())
     }
 
-    /// Marks an open dispute's bond as refundable to its disputer (a no-op if
-    /// there is none). The funds move on `claim_dispute_bond`.
-    fn refund_open_dispute(env: &Env, market_id: u64) {
-        if let Ok(mut dispute) = Self::open_dispute(env, market_id) {
-            dispute.payee = Some(dispute.disputer.clone());
-            Self::persist(env, &DataKey::Dispute(market_id), &dispute);
+    fn move_bond(
+        env: &Env,
+        token: &Address,
+        from: &Address,
+        to: &Address,
+        bond: i128,
+    ) -> Result<(), Error> {
+        match token::Client::new(env, token).try_transfer(from, to, &bond) {
+            Ok(Ok(())) => Ok(()),
+            _ => Err(Error::BondTransferFailed),
         }
+    }
+
+    /// The only place an open dispute becomes a settled one: records who is
+    /// owed the bond (`slash_to`, or the disputer when `None`) and reports it.
+    /// The funds move on `claim_dispute_bond`.
+    fn close_dispute(
+        env: &Env,
+        market_id: u64,
+        mut dispute: Dispute,
+        result: DisputeResult,
+        outcome: AttestedOutcome,
+        slash_to: Option<Address>,
+    ) {
+        let payee = slash_to.unwrap_or_else(|| dispute.disputer.clone());
+        dispute.payee = Some(payee.clone());
+        Self::persist(env, &DataKey::Dispute(market_id), &dispute);
+        DisputeClosed {
+            market_id,
+            result,
+            outcome,
+            payee,
+            token: dispute.token,
+            bond: dispute.bond,
+            closed_at: env.ledger().timestamp(),
+        }
+        .publish(env);
     }
 
     /// Executes the escalation authority's ruling: finalizes the market in
     /// market-core and assigns the bond. Upholding the proposal forfeits the
     /// bond to the treasury; any other ruling returns it to the disputer.
     fn apply_verdict(env: &Env, market_id: u64, verdict: Verdict) -> Result<(), Error> {
-        let mut dispute = Self::open_dispute(env, market_id)?;
+        let dispute = Self::open_dispute(env, market_id)?;
         let proposal = Self::load_proposal(env, market_id).ok_or(Error::MarketNotConfigured)?;
         let market_core: Address = Self::instance_get(env, DataKey::MarketCore)?;
         let core = MarketCoreClient::new(env, &market_core);
 
-        let upheld = proposal.outcome
-            == match verdict {
-                Verdict::Yes => AttestedOutcome::Yes,
-                Verdict::No => AttestedOutcome::No,
-                Verdict::Invalid => AttestedOutcome::Invalid,
-            };
+        let outcome = AttestedOutcome::from_verdict(verdict);
+        let upheld = proposal.outcome == outcome;
         match verdict {
             Verdict::Yes => core_call(core.try_resolve(&market_id, &market_core::Outcome::Yes))?,
             Verdict::No => core_call(core.try_resolve(&market_id, &market_core::Outcome::No))?,
             Verdict::Invalid => core_call(core.try_void_market(&market_id))?,
         }
-        dispute.payee = Some(if upheld {
-            core_call(core.try_get_config())?.treasury
+        let (result, slash_to) = if upheld {
+            let treasury = core_call(core.try_get_config())?.treasury;
+            (DisputeResult::Upheld, Some(treasury))
         } else {
-            dispute.disputer.clone()
-        });
-        Self::persist(env, &DataKey::Dispute(market_id), &dispute);
+            (DisputeResult::Overturned, None)
+        };
         Self::set_state(env, market_id, ResolutionState::Finalized);
         DisputeSettled {
             market_id,
@@ -2527,6 +2734,7 @@ impl Resolver {
             payout: dispute.bond,
         }
         .publish(env);
+        Self::close_dispute(env, market_id, dispute, result, outcome, slash_to);
         Ok(())
     }
 
@@ -3019,12 +3227,27 @@ impl Resolver {
         market_id: u64,
         rule: &ResolutionSpec,
         commitment: &BytesN<32>,
+        salt: Option<BytesN<32>>,
     ) -> Result<(), Error> {
         Self::assert_unconfigured(env, market_id)?;
         Self::validate_rule(rule)?;
         let close_time = Self::assert_matches_commitment(env, market_id, commitment)?;
         Self::store_rule(env, market_id, rule);
         Self::bump_market_entries(env, market_id, close_time);
+        if let ResolutionSpec::SignersDisputable(spec) = rule {
+            let members = match &spec.escalation {
+                Escalation::Guardian => 0,
+                Escalation::Committee(members, _) => members.len(),
+            };
+            let fits = spec.signers.len() + members <= MAX_REVEALED_ADDRESSES;
+            DisputableSpecRevealed {
+                market_id,
+                resolution_hash: commitment.clone(),
+                salt,
+                spec: fits.then(|| spec.clone()),
+            }
+            .publish(env);
+        }
         Ok(())
     }
 
@@ -3060,7 +3283,7 @@ impl Resolver {
 
     fn store_rule(env: &Env, market_id: u64, rule: &ResolutionSpec) {
         let storage = env.storage().persistent();
-        let (_key, state) = match rule {
+        let (key, state) = match rule {
             ResolutionSpec::Price(cfg) => {
                 let key = DataKey::Price(market_id);
                 storage.set(&key, cfg);
@@ -3092,7 +3315,14 @@ impl Resolver {
                 (key, ResolutionState::HybridPricePending)
             }
         };
-        storage.extend_ttl(&key, BUMP_THRESHOLD, BUMP_TO);
+        // Every other rule key gets the close-time-aware target from
+        // `bump_market_entries` (#16); a fixed bump here would suppress it.
+        if matches!(
+            rule,
+            ResolutionSpec::Committee(_) | ResolutionSpec::Hybrid(_)
+        ) {
+            storage.extend_ttl(&key, BUMP_THRESHOLD, BUMP_TO);
+        }
         if let Some((_, policy)) = Self::evidence_config_internal(env) {
             let p_key = DataKey::EvidencePolicy(market_id);
             storage.set(&p_key, &policy);
@@ -7963,7 +8193,7 @@ mod golden {
         let asset = OracleAsset::Other(Symbol::new(&env, "XLM"));
 
         // Empty policy is permissive.
-        let permissive = OraclePolicy::permissive();
+        let permissive = OraclePolicy::permissive(&env);
         assert_eq!(permissive.check(&other, &asset, 10), Ok(()));
 
         // Deny list rejects even when also allowed.
@@ -7972,7 +8202,7 @@ mod golden {
             deny: Vec::from_array(&env, [denied.clone()]),
             min_staleness: 0,
             max_staleness: 0,
-            require_asset_pair: Vec::new(),
+            require_asset_pair: Vec::new(&env),
         };
         assert_eq!(policy.check(&allowed, &asset, 10), Ok(()));
         assert_eq!(
@@ -7992,11 +8222,11 @@ mod golden {
         let oracle = Address::generate(&env);
         let asset = OracleAsset::Other(Symbol::new(&env, "XLM"));
         let policy = OraclePolicy {
-            allow: Vec::new(),
-            deny: Vec::new(),
+            allow: Vec::new(&env),
+            deny: Vec::new(&env),
             min_staleness: 5,
             max_staleness: 100,
-            require_asset_pair: Vec::new(),
+            require_asset_pair: Vec::new(&env),
         };
         assert_eq!(
             policy.check(&oracle, &asset, 4),
@@ -8017,8 +8247,8 @@ mod golden {
         let xlm = OracleAsset::Other(Symbol::new(&env, "XLM"));
         let btc = OracleAsset::Other(Symbol::new(&env, "BTC"));
         let policy = OraclePolicy {
-            allow: Vec::new(),
-            deny: Vec::new(),
+            allow: Vec::new(&env),
+            deny: Vec::new(&env),
             min_staleness: 0,
             max_staleness: 0,
             require_asset_pair: Vec::from_array(&env, [xlm.clone()]),
@@ -8041,11 +8271,11 @@ mod golden {
             unreachable!()
         };
         let policy = OraclePolicy {
-            allow: Vec::new(),
+            allow: Vec::new(&f.env),
             deny: Vec::from_array(&f.env, [spec.reflector.clone()]),
             min_staleness: 0,
             max_staleness: 0,
-            require_asset_pair: Vec::new(),
+            require_asset_pair: Vec::new(&f.env),
         };
         f.env.as_contract(&f.resolver_id, || {
             f.env
@@ -8067,10 +8297,10 @@ mod golden {
         };
         let policy = OraclePolicy {
             allow: Vec::from_array(&f.env, [spec.reflector.clone()]),
-            deny: Vec::new(),
+            deny: Vec::new(&f.env),
             min_staleness: 0,
             max_staleness: 0,
-            require_asset_pair: Vec::new(),
+            require_asset_pair: Vec::new(&f.env),
         };
         f.env.as_contract(&f.resolver_id, || {
             f.env

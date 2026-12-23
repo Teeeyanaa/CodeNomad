@@ -29,7 +29,14 @@ CHECKSUMS_FILE   := $(BUNDLE_DIR)/SHA256SUMS
 MANIFEST_FILE    := $(BUNDLE_DIR)/interface-manifest.json
 METADATA_FILE    := $(BUNDLE_DIR)/build-metadata.json
 
-.PHONY: release-bundle verify-bundle clean-release _build-artifacts _write-metadata
+# Resource benchmark baseline (issue #302). The reviewed baseline records the
+# worst-case CPU/memory/read-write usage for every market-core public
+# entrypoint; `make bench-check` fails when a run regresses beyond the
+# documented threshold.
+BENCH_BASELINE   ?= contracts/market-core/bench-baseline.json
+BENCH_THRESHOLD  ?= 10
+
+.PHONY: release-bundle verify-bundle clean-release _build-artifacts _write-metadata bench bench-check
 
 # --- Build -----------------------------------------------------------------
 
@@ -58,6 +65,52 @@ admin-rotation-runbook: build
 
 seed-market:
 	./scripts/seed-market.sh
+
+# --- Resource benchmarks (issue #302) --------------------------------------
+
+# Run the market-core resource benchmarks, which exercise every public
+# entrypoint with representative and maximum bounded inputs (YES/NO paths,
+# integer boundaries, rounding, pause/finality, insufficient liquidity) and
+# record CPU/memory/read-write usage.
+bench:
+	cargo test -p budget-tests -- --nocapture
+
+# Fail when a benchmarked entrypoint regresses beyond BENCH_THRESHOLD percent
+# of the reviewed baseline in $(BENCH_BASELINE).
+bench-check: bench
+	@echo ">> Checking resource usage against baseline $(BENCH_BASELINE) (threshold $(BENCH_THRESHOLD)%)"
+	@test -f $(BENCH_BASELINE) || { echo "ERROR: missing baseline $(BENCH_BASELINE)"; exit 1; }
+	@python3 - "$(BENCH_BASELINE)" "$(BENCH_THRESHOLD)" <<'PY'
+import json, sys
+baseline_path, threshold = sys.argv[1], float(sys.argv[2])
+with open(baseline_path) as f:
+    baseline = json.load(f)
+current_path = baseline.get("current", "target/bench-current.json")
+try:
+    with open(current_path) as f:
+        current = json.load(f)
+except FileNotFoundError:
+    print(f"ERROR: missing benchmark output {current_path}")
+    sys.exit(1)
+failed = False
+for name, base in baseline.get("entrypoints", {}).items():
+    cur = current.get("entrypoints", {}).get(name)
+    if cur is None:
+        print(f"ERROR: benchmark missing entrypoint {name}")
+        failed = True
+        continue
+    for metric in ("cpu", "memory", "readWrite"):
+        b, c = base.get(metric), cur.get(metric)
+        if b is None or c is None:
+            continue
+        limit = b * (1.0 + threshold / 100.0)
+        if c > limit:
+            print(f"REGRESSION: {name}.{metric} {c} > {limit:.0f} (baseline {b}, +{threshold}%)")
+            failed = True
+if failed:
+    sys.exit(1)
+print(">> Resource benchmark check passed")
+PY
 
 release-bundle: _build-artifacts
 	@echo ">> Assembling release bundle in $(BUNDLE_DIR)"

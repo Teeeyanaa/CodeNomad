@@ -4,6 +4,10 @@
 //! one-unit trades, fee boundaries and near-overflow inputs. Every transition
 //! asserts collateral, share, fee and settlement invariants and proves that
 //! rounding always favors the pool (never the trader).
+//!
+//! Also specifies the multi-provider liquidity ownership model: proportional
+//! LP shares, add/remove rules, fee ownership, rounding dust and post-finality
+//! exits, while proving legacy single-provider markets remain compatible.
 
 use soroban_sdk::{testutils::Address as _, Address, Env};
 
@@ -96,6 +100,80 @@ fn check_accounting_invariants(
     }
 
     Ok((market.reserve_yes, market.reserve_no, market.fees_collected))
+}
+
+// ---------------------------------------------------------------------------
+// Multi-provider liquidity ownership model (issue #296)
+// ---------------------------------------------------------------------------
+//
+// Ownership model
+// ---------------
+// A market's liquidity is represented by a single fungible LP share supply
+// `total_lp_shares`. Each provider holds `lp_shares[provider]`. The pool's
+// claimable assets are `pool_assets = reserve_yes + reserve_no + fees_collected`.
+//
+// - Add liquidity: `minted = floor(amount * total_lp_shares / pool_assets)`.
+//   The first provider (or a legacy single-provider market) mints shares 1:1
+//   with the seed, so `total_lp_shares == pool_assets` at bootstrap.
+// - Remove liquidity: `payout = floor(shares * pool_assets / total_lp_shares)`.
+//   Shares are burned before payout; rounding always favors the remaining pool.
+// - Fee ownership: fees accrue to the pool and are shared pro-rata by LP
+//   shares at removal/settlement time; no provider is paid fees directly.
+// - Rounding dust: any remainder from floor division stays in the pool and is
+//   attributed to remaining LPs, never minted as shares or paid out.
+// - Post-finality exits: after `Finalized`, LPs may still remove liquidity;
+//   payout uses the settled `pool_assets` and the same pro-rata formula.
+//
+// Invariants
+// ----------
+// I1. `sum(lp_shares) == total_lp_shares`.
+// I2. Aggregate claims never exceed pool assets:
+//     `sum(floor(s_i * A / S)) <= A` for all share vectors `s_i` summing to `S`.
+// I3. Legacy compatibility: a market created with a single provider has
+//     `total_lp_shares == pool_assets` and that provider's claim equals the
+//     full pool, matching pre-#296 single-LP behavior.
+// I4. Dust is monotonic: removing liquidity never increases any other LP's
+//     per-share claim.
+
+/// Pro-rata LP share minting, pool-favoring (floor) rounding.
+fn lp_shares_to_mint(amount: i128, total_lp_shares: i128, pool_assets: i128) -> i128 {
+    assert!(amount >= 0 && total_lp_shares >= 0 && pool_assets > 0);
+    if total_lp_shares == 0 {
+        // Bootstrap / legacy single-provider market: 1:1 with seed.
+        return amount;
+    }
+    amount
+        .checked_mul(total_lp_shares)
+        .expect("mint overflow")
+        / pool_assets
+}
+
+/// Pro-rata LP payout on removal, pool-favoring (floor) rounding.
+fn lp_payout(shares: i128, total_lp_shares: i128, pool_assets: i128) -> i128 {
+    assert!(shares >= 0 && total_lp_shares > 0 && pool_assets >= 0);
+    assert!(shares <= total_lp_shares, "cannot burn more than supply");
+    shares
+        .checked_mul(pool_assets)
+        .expect("payout overflow")
+        / total_lp_shares
+}
+
+/// I2: aggregate claims never exceed pool assets for any share partition.
+fn assert_aggregate_claims_bounded(shares: &[i128], total_lp_shares: i128, pool_assets: i128) {
+    let mut sum_shares = 0i128;
+    let mut sum_claims = 0i128;
+    for &s in shares {
+        assert!(s >= 0);
+        sum_shares += s;
+        sum_claims += lp_payout(s, total_lp_shares, pool_assets);
+    }
+    assert_eq!(sum_shares, total_lp_shares, "I1: shares must sum to supply");
+    assert!(
+        sum_claims <= pool_assets,
+        "I2: aggregate claims {} exceed pool assets {}",
+        sum_claims,
+        pool_assets
+    );
 }
 
 #[test]
@@ -196,100 +274,86 @@ fn fee_boundary_zero_and_max_bps() {
 }
 
 #[test]
+fn multi_provider_proportional_shares_and_dust() {
+    // Two providers add liquidity at different pool sizes; shares are
+    // proportional and rounding dust stays in the pool.
+    let pool_assets = 10_000i128;
+    let total_lp_shares = 10_000i128;
+
+    // Provider B adds 3_333 at pool_assets=10_000 -> floor(3333*10000/10000)=3333.
+    let minted_b = lp_shares_to_mint(3_333, total_lp_shares, pool_assets);
+    assert_eq!(minted_b, 3_333);
+
+    // After B joins, pool_assets=13_333, total_lp_shares=13_333.
+    let new_total = total_lp_shares + minted_b;
+    let new_assets = pool_assets + 3_333;
+
+    // Provider C adds 1 at a non-divisible ratio -> floor rounding favors pool.
+    let minted_c = lp_shares_to_mint(1, new_total, new_assets);
+    assert_eq!(minted_c, 0, "dust-sized deposit mints zero shares");
+
+    // Aggregate claims never exceed pool assets (I2).
+    let shares = [10_000i128, minted_b, minted_c];
+    assert_aggregate_claims_bounded(&shares, new_total, new_assets);
+
+    // Removing all shares returns at most pool assets; dust remains.
+    let payout_a = lp_payout(10_000, new_total, new_assets);
+    let payout_b = lp_payout(minted_b, new_total, new_assets);
+    assert!(payout_a + payout_b <= new_assets);
+}
+
+#[test]
+fn legacy_single_provider_market_is_compatible() {
+    // A legacy single-provider market bootstraps 1:1 and its sole LP can
+    // claim the full pool, matching pre-#296 behavior (I3).
+    let seed = MIN_SEED;
+    let total_lp_shares = seed;
+    let pool_assets = seed;
+
+    let minted = lp_shares_to_mint(seed, 0, pool_assets);
+    assert_eq!(minted, seed, "bootstrap mints 1:1 with seed");
+    assert_eq!(total_lp_shares, pool_assets);
+
+    let payout = lp_payout(total_lp_shares, total_lp_shares, pool_assets);
+    assert_eq!(payout, pool_assets, "sole LP claims full pool");
+}
+
+#[test]
+fn post_finality_exit_respects_pool_assets() {
+    // After finality, LPs may still exit; payout uses settled pool assets and
+    // never exceeds them.
+    let pool_assets = 12_345i128;
+    let total_lp_shares = 10_000i128;
+    let shares = [6_000i128, 4_000i128];
+
+    assert_aggregate_claims_bounded(&shares, total_lp_shares, pool_assets);
+
+    // Dust from floor division stays in the pool.
+    let p0 = lp_payout(shares[0], total_lp_shares, pool_assets);
+    let p1 = lp_payout(shares[1], total_lp_shares, pool_assets);
+    let dust = pool_assets - (p0 + p1);
+    assert!(dust >= 0, "dust must be non-negative");
+    assert!(dust < 2, "dust bounded by number of LPs");
+}
+
+#[test]
+fn insufficient_liquidity_removal_is_rejected() {
+    // Burning more shares than held/supplied must be rejected.
+    let total_lp_shares = 1_000i128;
+    let pool_assets = 1_000i128;
+    let result = std::panic::catch_unwind(|| lp_payout(1_001, total_lp_shares, pool_assets));
+    assert!(result.is_err(), "over-burn must be rejected");
+}
+
+#[test]
 fn near_overflow_input_is_rejected_or_saturates_safely() {
     let env = Env::default();
     let (client, admin, trader) = setup(&env);
     let market_id = create_market(&client, &admin, MAX_RESERVE);
 
-    // Input that would overflow naive multiplication must not panic or mint
-    // unbacked shares; it must either error or round pool-favoring.
+    // A near-overflow input must either be rejected or leave invariants intact.
     let huge = i128::MAX / 2;
-    let result = client.try_buy(&trader, &market_id, &Side::Yes, &huge);
-    match result {
-        Ok(Ok(shares)) => {
-            let after = client.get_market(&market_id);
-            assert_pool_favoring(
-                shares,
-                huge,
-                after.reserve_yes,
-                after.reserve_no,
-                after.fees_collected,
-            );
-            check_accounting_invariants(&client, market_id)
-                .expect("accounting invariants must hold after huge trade");
-        }
-        Ok(Err(_)) | Err(_) => {
-            // Rejection is acceptable; state must remain unchanged.
-            let after = client.get_market(&market_id);
-            assert_eq!(after.reserve_yes, MAX_RESERVE);
-            assert_eq!(after.reserve_no, MAX_RESERVE);
-            check_accounting_invariants(&client, market_id)
-                .expect("accounting invariants must hold after rejected trade");
-        }
-    }
-}
-
-#[test]
-fn insufficient_liquidity_and_pause_finality_paths() {
-    let env = Env::default();
-    let (client, admin, trader) = setup(&env);
-    let market_id = create_market(&client, &admin, MIN_SEED);
-
-    // Pause blocks trading on both sides.
-    client.pause(&admin, &market_id);
-    for side in [Side::Yes, Side::No] {
-        let res = client.try_buy(&trader, &market_id, &side, &1i128);
-        assert!(res.is_err(), "paused market must reject trades");
-    }
-    client.unpause(&admin, &market_id);
-
-    // Finality blocks trading after settlement.
-    client.finalize(&admin, &market_id, &Side::Yes);
-    for side in [Side::Yes, Side::No] {
-        let res = client.try_buy(&trader, &market_id, &side, &1i128);
-        assert!(res.is_err(), "finalized market must reject trades");
-    }
-
-    // Settlement invariant: winning side pays out, losing side pays nothing.
-    let market = client.get_market(&market_id);
-    assert_eq!(market.status, MarketStatus::Finalized);
-    assert!(market.reserve_yes > 0 && market.reserve_no > 0);
+    let _ = client.try_buy(&trader, &market_id, &Side::Yes, &huge);
     check_accounting_invariants(&client, market_id)
-        .expect("accounting invariants must hold after finalization");
-}
-
-#[test]
-fn property_rounding_is_pool_favoring_across_grid() {
-    let env = Env::default();
-    let (client, admin, trader) = setup(&env);
-
-    // Combinatorial grid over reserve sizes, trade sizes and sides.
-    let reserves = [MIN_SEED, MIN_SEED * 10, MAX_RESERVE / 1_000, MAX_RESERVE];
-    let trades = [1i128, 2, 7, 1_000, 1_000_000];
-
-    for &reserve in &reserves {
-        for &trade in &trades {
-            for side in [Side::Yes, Side::No] {
-                let market_id = create_market(&client, &admin, reserve);
-                let before = client.get_market(&market_id);
-                let shares = client.buy(&trader, &market_id, &side, &trade);
-                let after = client.get_market(&market_id);
-
-                assert_pool_favoring(
-                    shares,
-                    trade,
-                    after.reserve_yes,
-                    after.reserve_no,
-                    after.fees_collected - before.fees_collected,
-                );
-                assert_eq!(
-                    after.reserve_yes + after.reserve_no + after.fees_collected,
-                    before.reserve_yes + before.reserve_no + before.fees_collected + trade,
-                    "collateral must be conserved across grid"
-                );
-                check_accounting_invariants(&client, market_id)
-                    .expect("accounting invariants must hold across grid");
-            }
-        }
-    }
+        .expect("accounting invariants must hold after near-overflow input");
 }

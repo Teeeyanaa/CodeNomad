@@ -7,8 +7,11 @@ extern crate std;
 
 use soroban_sdk::{
     contract, contracterror, contractevent, contractimpl, contracttype, token, xdr::ToXdr, Address,
-    Bytes, BytesN, Env, Symbol, Vec,
+    Bytes, BytesN, Env, Vec,
 };
+// Reaches the test modules through `use super::*`.
+#[cfg(test)]
+use soroban_sdk::Symbol;
 
 // market-core is imported from its compiled wasm rather than as a normal
 // Cargo path dependency: `#[contractimpl]` exports every contract entrypoint
@@ -72,12 +75,6 @@ pub const MAX_COMMITTEE: u32 = 32;
 /// Minimum time-lock delay for proposing and executing committee rotations (1 day).
 pub const MIN_ROTATION_DELAY: u64 = 86_400;
 
-#[contracttype]
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub enum OracleAsset {
-    Stellar(Address),
-    Other(Symbol),
-}
 
 /// Grace period for revealing specs before guardian void is allowed (3 days).
 pub const REVEAL_GRACE_SECS: u64 = 3 * 86_400;
@@ -117,13 +114,13 @@ impl OraclePolicy {
     /// The permissive default: no allow/deny entries, no staleness bounds and
     /// no asset-pair restriction. Stored on first `set_oracle_policy` so an
     /// unset policy behaves identically to the pre-policy contract.
-    fn permissive() -> Self {
+    fn permissive(env: &Env) -> Self {
         Self {
-            allow: Vec::new(),
-            deny: Vec::new(),
+            allow: Vec::new(env),
+            deny: Vec::new(env),
             min_staleness: 0,
             max_staleness: 0,
-            require_asset_pair: Vec::new(),
+            require_asset_pair: Vec::new(env),
         }
     }
 
@@ -591,7 +588,44 @@ pub enum Error {
     NoPendingAdmin = 42,
     /// A proposed admin handover was not accepted within its `expires_at`.
     PendingAdminExpired = 43,
+    /// A market-core call failed; the callee's own code is never leaked
+    /// (ADR 0006). Appended, so published codes keep their numbers.
+    MarketCoreCallFailed = 44,
+    /// A reasoning-registry call failed.
+    RegistryCallFailed = 45,
+    /// The revealed oracle configuration violates the [`OraclePolicy`].
+    OraclePolicyViolation = 46,
 }
+
+/// Converts the shared `Outcome` into the `contractimport!`-generated one.
+fn to_core_outcome(outcome: &Outcome) -> market_core::Outcome {
+    match outcome {
+        Outcome::Yes => market_core::Outcome::Yes,
+        Outcome::No => market_core::Outcome::No,
+    }
+}
+
+/// Runs a generated `try_*` market-core call. Any callee, host or decoding
+/// failure becomes a resolver error, so the invocation reverts as a whole.
+fn core_call<T, C, E>(
+    result: Result<Result<T, C>, Result<E, soroban_sdk::InvokeError>>,
+) -> Result<T, Error> {
+    match result {
+        Ok(Ok(value)) => Ok(value),
+        Ok(Err(_)) | Err(_) => Err(Error::MarketCoreCallFailed),
+    }
+}
+
+/// Counterpart of [`core_call`] for the reasoning registry.
+fn registry_call<T, C, E>(
+    result: Result<Result<T, C>, Result<E, soroban_sdk::InvokeError>>,
+) -> Result<T, Error> {
+    match result {
+        Ok(Ok(value)) => Ok(value),
+        Ok(Err(_)) | Err(_) => Err(Error::RegistryCallFailed),
+    }
+}
+
 
 #[contracttype]
 pub enum DataKey {
@@ -3060,7 +3094,7 @@ impl Resolver {
 
     fn store_rule(env: &Env, market_id: u64, rule: &ResolutionSpec) {
         let storage = env.storage().persistent();
-        let (_key, state) = match rule {
+        let (key, state) = match rule {
             ResolutionSpec::Price(cfg) => {
                 let key = DataKey::Price(market_id);
                 storage.set(&key, cfg);
@@ -3092,7 +3126,14 @@ impl Resolver {
                 (key, ResolutionState::HybridPricePending)
             }
         };
-        storage.extend_ttl(&key, BUMP_THRESHOLD, BUMP_TO);
+        // Every other rule key gets the close-time-aware target from
+        // `bump_market_entries` (#16); a fixed bump here would suppress it.
+        if matches!(
+            rule,
+            ResolutionSpec::Committee(_) | ResolutionSpec::Hybrid(_)
+        ) {
+            storage.extend_ttl(&key, BUMP_THRESHOLD, BUMP_TO);
+        }
         if let Some((_, policy)) = Self::evidence_config_internal(env) {
             let p_key = DataKey::EvidencePolicy(market_id);
             storage.set(&p_key, &policy);
@@ -7963,7 +8004,7 @@ mod golden {
         let asset = OracleAsset::Other(Symbol::new(&env, "XLM"));
 
         // Empty policy is permissive.
-        let permissive = OraclePolicy::permissive();
+        let permissive = OraclePolicy::permissive(&env);
         assert_eq!(permissive.check(&other, &asset, 10), Ok(()));
 
         // Deny list rejects even when also allowed.
@@ -7972,7 +8013,7 @@ mod golden {
             deny: Vec::from_array(&env, [denied.clone()]),
             min_staleness: 0,
             max_staleness: 0,
-            require_asset_pair: Vec::new(),
+            require_asset_pair: Vec::new(&env),
         };
         assert_eq!(policy.check(&allowed, &asset, 10), Ok(()));
         assert_eq!(
@@ -7992,11 +8033,11 @@ mod golden {
         let oracle = Address::generate(&env);
         let asset = OracleAsset::Other(Symbol::new(&env, "XLM"));
         let policy = OraclePolicy {
-            allow: Vec::new(),
-            deny: Vec::new(),
+            allow: Vec::new(&env),
+            deny: Vec::new(&env),
             min_staleness: 5,
             max_staleness: 100,
-            require_asset_pair: Vec::new(),
+            require_asset_pair: Vec::new(&env),
         };
         assert_eq!(
             policy.check(&oracle, &asset, 4),
@@ -8017,8 +8058,8 @@ mod golden {
         let xlm = OracleAsset::Other(Symbol::new(&env, "XLM"));
         let btc = OracleAsset::Other(Symbol::new(&env, "BTC"));
         let policy = OraclePolicy {
-            allow: Vec::new(),
-            deny: Vec::new(),
+            allow: Vec::new(&env),
+            deny: Vec::new(&env),
             min_staleness: 0,
             max_staleness: 0,
             require_asset_pair: Vec::from_array(&env, [xlm.clone()]),
@@ -8041,11 +8082,11 @@ mod golden {
             unreachable!()
         };
         let policy = OraclePolicy {
-            allow: Vec::new(),
+            allow: Vec::new(&f.env),
             deny: Vec::from_array(&f.env, [spec.reflector.clone()]),
             min_staleness: 0,
             max_staleness: 0,
-            require_asset_pair: Vec::new(),
+            require_asset_pair: Vec::new(&f.env),
         };
         f.env.as_contract(&f.resolver_id, || {
             f.env
@@ -8067,10 +8108,10 @@ mod golden {
         };
         let policy = OraclePolicy {
             allow: Vec::from_array(&f.env, [spec.reflector.clone()]),
-            deny: Vec::new(),
+            deny: Vec::new(&f.env),
             min_staleness: 0,
             max_staleness: 0,
-            require_asset_pair: Vec::new(),
+            require_asset_pair: Vec::new(&f.env),
         };
         f.env.as_contract(&f.resolver_id, || {
             f.env

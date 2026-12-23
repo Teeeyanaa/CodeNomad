@@ -1086,10 +1086,8 @@ name = "integration-tests"
 version = "0.1.0"
 dependencies = [
  "market-core",
- "proptest",
- "serde",
- "serde_json",
  "soroban-sdk",
+ "timelock",
  "treasury",
 ]
 

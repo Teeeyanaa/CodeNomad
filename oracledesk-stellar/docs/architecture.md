@@ -257,9 +257,10 @@ subject to time windows and typed audit reasons.
 SEP-40 oracles, Reflector included, keep a bounded history: records are
 published at a fixed cadence (the feed's `resolution()`) and only a fixed
 number of recent ones are retained, so `price(asset, timestamp)` returns
-`None` once `timestamp` falls outside that window. Look the current values
-up from Reflector's documentation or the feed contract itself; do not
-assume them. A price market nobody resolves before its `close_time` record
+`None` once `timestamp` falls outside that window. The verified values are in
+[`reflector-feeds.md`](./reflector-feeds.md): 256 ticks of 300 s, less than
+the 24 h the feeds advertise. That document also explains why `close_time`
+must not fall on a tick. A price market nobody resolves before its `close_time` record
 ages out would otherwise return `PriceUnavailable` forever and could only be
 voided.
 

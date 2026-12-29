@@ -293,13 +293,13 @@ anywhere under `oracledesk-stellar/`.
 
 ## Blocked / not attempted
 
-- **Reflector (SEP-40) price-mode resolution on live testnet**: `resolver`'s
-  `PriceThreshold` mode is implemented and unit-tested (with a mock
-  reflector), but no real testnet Reflector contract address was used
-  anywhere — there was no way to look one up and verify it against
-  Reflector's own current docs in this session (no browsing tool was
-  used for this). The demo uses **signer mode** instead, which needs no
-  external oracle. See `docs/wave-issues/05-reflector-feed-discovery.md`.
+- **Reflector (SEP-40) price-mode resolution on live testnet**: the feeds
+  themselves are now verified against Reflector's registry and by read-only
+  on-chain queries (`docs/reflector-feeds.md`), and the resolver is tested
+  against a fixture with their profile
+  (`contracts/resolver/tests/reflector_profile.rs`). No market has been
+  resolved from a live feed on testnet yet. The demo uses **signer mode**,
+  which needs no external oracle.
 - **A real testnet USDC issuer** (e.g. Circle's): not used. `scripts/
   deploy-testnet.sh` deploys a **self-issued** test "USDC" (a real SEP-41
   Stellar Asset Contract, 7 decimals, matching the design doc) rather than
